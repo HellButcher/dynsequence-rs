@@ -370,12 +370,12 @@ impl<T: ?Sized, A: Allocator> DynSequence<T, A> {
 
     #[cfg(feature = "unstable")]
     #[inline]
-    pub fn insert<U>(&mut self, index: usize, src: U) -> &mut T
+    pub fn insert<U>(&mut self, index: usize, mut src: U) -> &mut T
     where
         U: Unsize<T>,
     {
         unsafe {
-            let r = self.insert_raw(index, &src);
+            let r = self.insert_raw(index, &mut src);
             mem::forget(src);
             r
         }
@@ -383,12 +383,12 @@ impl<T: ?Sized, A: Allocator> DynSequence<T, A> {
 
     #[cfg(feature = "unstable")]
     #[inline]
-    pub fn push<U>(&mut self, src: U) -> &mut T
+    pub fn push<U>(&mut self, mut src: U) -> &mut T
     where
         U: Unsize<T>,
     {
         unsafe {
-            let r = self.push_raw(&src);
+            let r = self.push_raw(&mut src);
             mem::forget(src);
             r
         }
