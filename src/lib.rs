@@ -4,9 +4,10 @@
 
 extern crate alloc;
 
-use alloc::alloc::{Allocator, Global, Layout, handle_alloc_error};
+use alloc::alloc::{Global, handle_alloc_error};
 use alloc::vec::Vec;
 use core::{
+    alloc::{Allocator, Layout},
     iter::FusedIterator,
     mem,
     ops::{Deref, DerefMut, Index, IndexMut},
@@ -16,32 +17,6 @@ use core::{
 #[cfg(feature = "unstable")]
 use core::marker::Unsize;
 
-#[inline]
-#[allow(dead_code)]
-fn ptr_with_metadata_of<T: ?Sized, U: ?Sized>(ptr: *const T, meta: *const U) -> *const U {
-    #[cfg(not(feature = "unstable"))]
-    {
-        // workaround for missing `with_metadata_of` in stable Rust
-        #[repr(C)]
-        union PtrMetaHack<U: ?Sized> {
-            thin: *const (),
-            fat: *const U,
-        }
-        // initialize the fat pointer (but with wrong provenance)
-        let mut tmp = PtrMetaHack {
-            fat: meta.with_addr(ptr.addr()),
-        };
-        // override the thin pointer part (incuding the correct provenance)
-        tmp.thin = ptr.cast();
-        // return the fat pointer (now with correct provenance)
-        // SAFETY: The fat pointer is initialized with the correct metadata and provenance, so it is safe to return it.
-        unsafe { tmp.fat }
-    }
-    #[cfg(feature = "unstable")]
-    {
-        ptr.with_metadata_of(meta)
-    }
-}
 #[inline]
 fn ptr_mut_with_metadata_of<T: ?Sized, U: ?Sized>(ptr: *mut T, meta: *mut U) -> *mut U {
     #[cfg(not(feature = "unstable"))]
@@ -67,6 +42,7 @@ fn ptr_mut_with_metadata_of<T: ?Sized, U: ?Sized>(ptr: *mut T, meta: *mut U) -> 
         ptr.with_metadata_of(meta)
     }
 }
+
 // Append-Only or Clear-All Memory
 pub(crate) struct Blocks<A: Allocator = Global> {
     blocks: Vec<(NonNull<[u8]>, Layout), A>,
@@ -76,10 +52,6 @@ pub(crate) struct Blocks<A: Allocator = Global> {
 }
 
 impl Blocks {
-    pub const fn new() -> Self {
-        Self::with_blocksize(128)
-    }
-
     /// Constructs a new [`Blocks`] with the given block size using the global allocator.
     pub const fn with_blocksize(block_size: usize) -> Self {
         Self {
@@ -122,6 +94,7 @@ impl<A: Allocator> Blocks<A> {
         let size = layout.size();
         let align = layout.align();
         if let Some((block, block_layout)) = self.blocks.last_mut().copied() {
+            // SAFETY: next_block_offset is within the bounds of the allocated block, ensured when setted
             let ptr = unsafe { block.cast::<u8>().add(self.next_block_offset) };
             let align_offset = ptr.align_offset(align);
             if let Some(end) = self
@@ -131,7 +104,8 @@ impl<A: Allocator> Blocks<A> {
                 && end <= block_layout.size()
             {
                 self.next_block_offset = end;
-                return ptr.cast_slice(size);
+                // SAFETY: `ptr.add(align_offset)` is within the bounds of the allocated block, as ensured by the previous checks.
+                return unsafe { ptr.add(align_offset) }.cast_slice(size);
             }
         }
         // allocate a new block
@@ -149,21 +123,17 @@ impl<A: Allocator> Blocks<A> {
             block_size
         };
 
-        unsafe {
-            let block_layout = Layout::from_size_align_unchecked(block_size, align);
-            // Stable `Allocator::allocate_zeroed` returns `NonNull<[u8]>` (fat pointer).
-            // We store it alongside the Layout; fat pointers are reconstructed by callers
-            // using `ptr_mut_with_metadata_of` when dealing with unsized types.
-            let Ok(block) = self.alloc.allocate_zeroed(block_layout) else {
-                handle_alloc_error(block_layout);
-            };
-            self.blocks.push((block, block_layout));
-            self.next_block_offset = size;
-            // Return thin data pointer. For unsized types, callers reconstruct a fat
-            // pointer using `ptr_mut_with_metadata_of` with the source value as metadata.
-            // SAFETY: `NonNull<[u8]>`'s data pointer is a valid thin pointer.
-            block.cast::<u8>().cast_slice(size)
-        }
+        // SAFETY: `block_size` and `align` are valid
+        let block_layout = unsafe { Layout::from_size_align_unchecked(block_size, align) };
+        // Stable `Allocator::allocate_zeroed` returns `NonNull<[u8]>` (fat pointer).
+        // We store it alongside the Layout; fat pointers are reconstructed by callers
+        // using `ptr_mut_with_metadata_of` when dealing with unsized types.
+        let Ok(block) = self.alloc.allocate_zeroed(block_layout) else {
+            handle_alloc_error(block_layout);
+        };
+        self.blocks.push((block, block_layout));
+        self.next_block_offset = size;
+        block.cast::<u8>().cast_slice(size)
     }
 
     /// # Safety
@@ -175,11 +145,12 @@ impl<A: Allocator> Blocks<A> {
     /// * `src` must point to a properly initialized value of type `T`.
     /// * `src` must not be used or dropped anymore (use `std::mem::forget`)
     pub unsafe fn push_raw<T: ?Sized>(&mut self, src: *mut T) -> DynBlockRef<'_, T> {
+        // SAFETY: safety conditions are guaranteed by the caller
         let layout = unsafe { Layout::for_value_raw(src) };
-        let dst = self.next_ptr(layout);
+        let dst = self.next_ptr(layout).cast::<u8>();
+        // SAFETY: safety conditions are guaranteed by the caller
         unsafe {
-            dst.cast::<u8>()
-                .as_ptr()
+            dst.as_ptr()
                 .copy_from_nonoverlapping(src.cast::<u8>(), layout.size());
             let dst = ptr_mut_with_metadata_of(dst.as_ptr(), src);
             DynBlockRef(dst.as_mut_unchecked())
@@ -201,10 +172,9 @@ impl<A: Allocator> Blocks<A> {
         let len = self.blocks.len();
         for i in 0..len {
             let (block, layout) = self.blocks[i];
-            // SAFETY: `NonNull<[u8]>`'s data pointer is a valid `NonNull<u8>`.
-            let thin = unsafe { NonNull::new_unchecked(block.as_ptr().cast::<u8>()) };
+            // SAFETY: block was allocated by this allocator with the given layout, so it is safe to deallocate it.
             unsafe {
-                self.alloc.deallocate(thin, layout);
+                self.alloc.deallocate(block.cast::<u8>(), layout);
             }
         }
         self.blocks.clear();
@@ -217,15 +187,6 @@ impl<A: Allocator> Blocks<A> {
         self.clear_full();
         self.next_block_offset = 0;
         self.blocks.push(last);
-    }
-
-    #[inline]
-    fn current_block_free_space(&self) -> usize {
-        if let Some((_, layout)) = self.blocks.last() {
-            layout.size() - self.next_block_offset
-        } else {
-            0
-        }
     }
 
     pub fn append_dynblocks(&mut self, other: &mut Self) {
@@ -254,8 +215,10 @@ impl<A: Allocator + Clone + Default> Default for Blocks<A> {
 struct DynBlockRef<'l, T: ?Sized>(&'l mut T);
 
 impl<'l, T: ?Sized> DynBlockRef<'l, T> {
-    pub fn into_mut(self) -> &'l mut T {
+    /// SAFETY: The caller must ensure that drop_in_place is called on the underlying pointer.
+    pub unsafe fn into_mut(self) -> &'l mut T {
         let r: *mut T = self.0;
+        // SAFETY: caller guarantees proper drop handling.
         unsafe {
             mem::forget(self);
             &mut *r

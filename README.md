@@ -7,6 +7,10 @@
 
 <!-- Short Introduction -->
 
+> [!NOTE]
+> since [rust 1.100](https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/#allocator-api) the allocator API has been stabilized:
+> It might make more sense to use an `Allocator` like [`bumpalo`](https://crates.io/crates/bumpalo) together with a `Vec<Box<dyn Trait, &'_ Bump>, &'_ Bump>`.
+
 `DynSequence<dyn Trait>` is like `Vec<Box<dyn Trait>>`, but with an optimization that avoids allocations. This works by using multiple larger blocks of memory and storing their pointers in a `Vec`. This means, the items are randomly accessible, but may not lay in continues memory.
 
 ## Example
